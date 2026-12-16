@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Noise Monitor</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.png">
+<style>
+:root{--bg:#eef2f5;--panel:#fff;--ink:#14212b;--mute:#5b6b78;--line:#d5dde3;color-scheme:light}
+:root[data-theme="dark"]{--bg:#0f1a24;--panel:#172634;--ink:#e8f0f6;--mute:#93a7b8;--line:#2a3d4e;color-scheme:dark}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--ink);font:15px "Avenir Next",system-ui,sans-serif;padding:calc(12px + env(safe-area-inset-top)) 12px calc(12px + env(safe-area-inset-bottom));max-width:720px;margin:auto}
+header,.row{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+h1{font-size:18px}
+button{font:inherit;font-weight:600;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 14px}
+#go{width:100%;background:var(--ink);color:var(--bg);margin:10px 0}
+section{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
+#db{font-size:72px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+small{color:var(--mute)}
+canvas{width:100%;display:block}
+#spec{height:260px}#fall{height:120px}
+.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center;margin-top:10px}
+.stats b{display:block;font-size:18px}
+.key span{font-size:12px;margin-right:10px;white-space:nowrap}
+.key i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px}
+input{width:100%}
+</style>
+</head>
+<body>
+<header><h1>Noise monitor</h1><div><button id="mode">Color: level</button> <button id="theme">Theme</button></div></header>
+<button id="go">Start listening</button>
+<p id="msg" role="status"></p>
+<section>
+  <div class="row"><div><span id="db">--</span> <small>dB (estimated)</small></div><b id="word">Stopped</b></div>
+  <div class="stats">
+    <div><small>Average</small><b id="avg">--</b></div>
+    <div><small>Maximum</small><b id="max">--</b></div>
+    <div><small>Loudest frequency</small><b id="peak">--</b></div>
+  </div>
+</section>
+<section>
+  <canvas id="spec" aria-label="Level by frequency band"></canvas>
+  <div class="key" id="key"></div>
+</section>
+<section>
+  <small>History: low pitch at the bottom, high at the top, newest on the right</small>
+  <canvas id="fall" width="360" height="112"></canvas>
+</section>
+<section>
+  <label for="cal"><small>Calibration offset: <b id="calv">100</b>. Adjust until the reading matches a real sound level meter.</small></label>
+  <input id="cal" type="range" min="60" max="140" value="100">
+</section>
+<script>
+const $=id=>document.getElementById(id), root=document.documentElement;
+const F=[31.5,40,50,63,80,100,125,160,200,250,315,400,500,630,800,1000,1250,1600,2000,2500,3150,4000,5000,6300,8000,10000,12500,16000];
+const LEVEL=[[50,'#1fa98a','Quiet, under 50'],[70,'#8ab82e','Moderate, 50–70'],[85,'#f0a020','Loud, 70–85'],[999,'#e5484d','Harmful over time, 85+']];
+const RANGE=[[250,'#8b6ce0','Bass, under 250 Hz'],[4000,'#2196d3','Mids, 250 Hz–4 kHz'],[99999,'#e0679a','Treble, over 4 kHz']];
+let mode='level', ctx, stream, an, raf, freq, time, peaks=F.map(()=>0), sum=0, n=0, max=0, last=0, vals=F.map(()=>0);
+const hz=f=>f>=1000?+(f/1000).toFixed(1)+'k':Math.round(f);
+const pick=(t,v)=>t.find(x=>v<x[0]);
+const css=v=>getComputedStyle(root).getPropertyValue(v);
+
+function setTheme(t){root.dataset.theme=t;try{localStorage.setItem('theme',t)}catch(e){}draw()}
+function key(){$('key').innerHTML=(mode==='level'?LEVEL:RANGE).map(x=>`<span><i style="background:${x[1]}"></i>${x[2]}</span>`).join('')}
+
+function draw(){
+  const c=$('spec'), r=devicePixelRatio||1, w=c.clientWidth, h=c.clientHeight;
+  c.width=w*r;c.height=h*r;
+  const g=c.getContext('2d');g.scale(r,r);g.font='11px system-ui';
+  const left=24, H=h-18, bw=(w-left)/F.length, y=v=>H-Math.min(v,110)/110*(H-6);
+  g.strokeStyle=css('--line');g.fillStyle=css('--mute');
+  for(let d=0;d<=100;d+=20){g.fillText(d,0,y(d)+4);g.beginPath();g.moveTo(left,y(d));g.lineTo(w,y(d));g.stroke()}
+  F.forEach((f,i)=>{
+    const x=left+i*bw;
+    g.fillStyle=mode==='level'?pick(LEVEL,vals[i])[1]:pick(RANGE,f)[1];
+    g.fillRect(x+1,y(vals[i]),bw-2,H-y(vals[i]));
+    if(peaks[i]>0){g.fillStyle=css('--ink');g.fillRect(x+1,y(peaks[i]),bw-2,2)}
+    if(i%5===0){g.fillStyle=css('--mute');g.fillText(hz(f),x,h-4)}
+  });
+}
+
+function tick(now){
+  raf=requestAnimationFrame(tick);
+  if(now-last<50)return; last=now;
+  const off=+$('cal').value, bin=ctx.sampleRate/an.fftSize;
+  an.getFloatFrequencyData(freq);an.getFloatTimeDomainData(time);
+  vals=F.map((f,i)=>{
+    const a=Math.max(1,Math.round(f/1.122/bin)), b=Math.max(a+1,Math.round(f*1.122/bin));
+    let p=0;for(let k=a;k<b&&k<freq.length;k++)p+=10**(freq[k]/10);
+    const v=Math.max(0,10*Math.log10(p||1e-12)+off);
+    peaks[i]=Math.max(v,peaks[i]-.6);return v;
+  });
+  let s=0;for(const x of time)s+=x*x;
+  const db=Math.max(0,10*Math.log10(s/time.length||1e-12)+off);
+  sum+=10**(db/10);n++;max=Math.max(max,db);
+  const top=vals.indexOf(Math.max(...vals)), lv=pick(LEVEL,db);
+  if(n%4===1){
+    $('db').textContent=Math.round(db);$('db').style.color=lv[1];
+    $('word').textContent=lv[2].split(',')[0];
+    $('avg').textContent=Math.round(10*Math.log10(sum/n));
+    $('max').textContent=Math.round(max);
+    $('peak').textContent=hz(F[top])+'Hz';
+  }
+  const fc=$('fall'), g=fc.getContext('2d');
+  g.drawImage(fc,-2,0);
+  vals.forEach((v,i)=>{
+    g.fillStyle=`hsl(${240-Math.min(1,v/90)*240} 80% ${15+Math.min(1,v/90)*40}%)`;
+    g.fillRect(fc.width-2,fc.height-(i+1)*4,2,4);
+  });
+  draw();
+}
+
+function stop(){
+  cancelAnimationFrame(raf);
+  stream&&stream.getTracks().forEach(t=>t.stop());
+  ctx&&ctx.close();stream=ctx=null;
+  $('go').textContent='Start listening';$('word').textContent='Stopped';
+}
+
+$('go').onclick=async()=>{
+  if(stream)return stop();
+  $('msg').textContent='';
+  try{
+    ctx=new (window.AudioContext||window.webkitAudioContext)();
+    ctx.resume();
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    an=ctx.createAnalyser();an.fftSize=8192;an.smoothingTimeConstant=.6;
+    ctx.createMediaStreamSource(stream).connect(an);
+    freq=new Float32Array(an.frequencyBinCount);time=new Float32Array(an.fftSize);
+    sum=n=max=0;peaks.fill(0);
+    $('go').textContent='Stop';
+    raf=requestAnimationFrame(tick);
+  }catch(e){
+    stop();
+    $('msg').textContent='Microphone unavailable. Open this page from an https:// address and allow microphone access in your browser settings.';
+  }
+};
+$('theme').onclick=()=>setTheme(root.dataset.theme==='dark'?'light':'dark');
+$('mode').onclick=()=>{mode=mode==='level'?'range':'level';$('mode').textContent='Color: '+mode;key();draw()};
+$('cal').oninput=e=>$('calv').textContent=e.target.value;
+addEventListener('resize',draw);
+let saved;try{saved=localStorage.getItem('theme')}catch(e){}
+key();setTheme(saved||(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'));
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').then(()=>navigator.serviceWorker.ready).then(()=>$('msg').textContent||($('msg').textContent='Ready to use offline.')).catch(()=>{});
+</script>
+</body>
+</html>
